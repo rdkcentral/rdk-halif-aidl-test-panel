@@ -52,7 +52,23 @@ android::binder::Status PanelOutputEventListener::onRefreshRateChanged(double re
 
 android::binder::Status PanelOutputEventListener::onStateChanged(State oldState, State newState)
 {
+    {
+        std::lock_guard<std::mutex> lock(mStateChangeMutex);
+        mStateChangeQueue.emplace(oldState, newState);
+    }
     UT_LOG_INFO("PanelOutputEventListener::onStateChanged[%d -> %d]",
         static_cast<int>(oldState), static_cast<int>(newState));
     return Status::ok();
+}
+
+bool PanelOutputEventListener::getNextStateChange(std::pair<State, State>& stateChange)
+{
+    std::lock_guard<std::mutex> lock(mStateChangeMutex);
+    if (mStateChangeQueue.empty())
+    {
+        return false;
+    }
+    stateChange = mStateChangeQueue.front();
+    mStateChangeQueue.pop();
+    return true;
 }

@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include <binder/IInterface.h>
+
 using android::binder::Status;
 using com::rdk::hal::videodecoder::DynamicRange;
 
@@ -21,6 +23,23 @@ bool hasRefreshRate(const Capabilities& capabilities, double refreshRateHz)
     return std::find(capabilities.supportedRefreshRatesHz.begin(),
         capabilities.supportedRefreshRatesHz.end(), refreshRateHz) !=
         capabilities.supportedRefreshRatesHz.end();
+}
+
+// Clients in other processes receive a new interface proxy on each call, so
+// listeners are identified by their underlying binder.
+bool isSameListener(const android::sp<IPanelOutputEventListener>& a,
+    const android::sp<IPanelOutputEventListener>& b)
+{
+    return android::IInterface::asBinder(a) == android::IInterface::asBinder(b);
+}
+
+void notifyStateChanged(const std::vector<android::sp<IPanelOutputEventListener>>& listeners,
+    State oldState, State newState)
+{
+    for (const auto& listener : listeners)
+    {
+        listener->onStateChanged(oldState, newState);
+    }
 }
 }
 
@@ -123,7 +142,8 @@ Status PanelOutput::registerListener(const android::sp<IPanelOutputEventListener
         return Status::fromExceptionCode(Status::EX_NULL_POINTER);
     }
     std::lock_guard<std::mutex> lock(mMutex);
-    const auto existing = std::find(mEventListeners.begin(), mEventListeners.end(), listener);
+    const auto existing = std::find_if(mEventListeners.begin(), mEventListeners.end(),
+        [&listener](const auto& registered) { return isSameListener(registered, listener); });
     *result = existing == mEventListeners.end();
     if (*result)
     {
@@ -139,7 +159,8 @@ Status PanelOutput::unregisterListener(const android::sp<IPanelOutputEventListen
         return Status::fromExceptionCode(Status::EX_NULL_POINTER);
     }
     std::lock_guard<std::mutex> lock(mMutex);
-    const auto existing = std::find(mEventListeners.begin(), mEventListeners.end(), listener);
+    const auto existing = std::find_if(mEventListeners.begin(), mEventListeners.end(),
+        [&listener](const auto& registered) { return isSameListener(registered, listener); });
     *result = existing != mEventListeners.end();
     if (*result)
     {
@@ -167,6 +188,8 @@ Status PanelOutputController::start(bool* result)
     {
         return Status::fromExceptionCode(Status::EX_ILLEGAL_STATE);
     }
+    notifyStateChanged(mOutput.mEventListeners, State::STOPPED, State::STARTING);
+    notifyStateChanged(mOutput.mEventListeners, State::STARTING, State::STARTED);
     mOutput.mState = State::STARTED;
     *result = true;
     return Status::ok();
@@ -194,6 +217,8 @@ Status PanelOutputController::stop(bool* result)
     {
         return Status::fromExceptionCode(Status::EX_ILLEGAL_STATE);
     }
+    notifyStateChanged(mOutput.mEventListeners, State::STARTED, State::STOPPING);
+    notifyStateChanged(mOutput.mEventListeners, State::STOPPING, State::STOPPED);
     mOutput.mState = State::STOPPED;
     *result = true;
     return Status::ok();
@@ -296,7 +321,21 @@ Status PanelOutputController::setPQParameters(
     {
         return Status::fromExceptionCode(Status::EX_ILLEGAL_ARGUMENT);
     }
-    mOutput.mPQParameters = configurations;
+    for (const auto& configuration : configurations)
+    {
+        const auto stored = std::find_if(mOutput.mPQParameters.begin(), mOutput.mPQParameters.end(),
+            [&configuration](const PQParameterConfiguration& entry) {
+                return entry.selector == configuration.selector;
+            });
+        if (stored != mOutput.mPQParameters.end())
+        {
+            *stored = configuration;
+        }
+        else
+        {
+            mOutput.mPQParameters.push_back(configuration);
+        }
+    }
     *result = ErrorCode::SUCCESS;
     return Status::ok();
 }
@@ -323,6 +362,12 @@ Status PanelOutputController::getPQParameters(const std::vector<PQParameterSelec
     {
         PQParameterConfiguration configuration;
         configuration.selector = selector;
+        const auto stored = std::find_if(mOutput.mPQParameters.begin(), mOutput.mPQParameters.end(),
+            [&selector](const PQParameterConfiguration& entry) { return entry.selector == selector; });
+        if (stored != mOutput.mPQParameters.end())
+        {
+            configuration.value = stored->value;
+        }
         returned->push_back(configuration);
     }
     *result = true;
@@ -332,7 +377,29 @@ Status PanelOutputController::getPQParameters(const std::vector<PQParameterSelec
 Status PanelOutputController::getDefaultPQParameters(const std::vector<PQParameterSelector>& requested,
     std::vector<PQParameterConfiguration>* defaults, bool* result)
 {
-    return getPQParameters(requested, defaults, result);
+    if (result == nullptr || defaults == nullptr)
+    {
+        return Status::fromExceptionCode(Status::EX_NULL_POINTER);
+    }
+    std::lock_guard<std::mutex> lock(mOutput.mMutex);
+    const Status status = requireStarted();
+    if (!status.isOk())
+    {
+        return status;
+    }
+    if (requested.empty())
+    {
+        return Status::fromExceptionCode(Status::EX_ILLEGAL_ARGUMENT);
+    }
+    defaults->clear();
+    for (const auto& selector : requested)
+    {
+        PQParameterConfiguration configuration;
+        configuration.selector = selector;
+        defaults->push_back(configuration);
+    }
+    *result = true;
+    return Status::ok();
 }
 
 Status PanelOutputController::getPQParameterCapabilities(
@@ -353,6 +420,23 @@ Status PanelOutputController::getPQParameterCapabilities(
         mOutput.mCapabilities.supportedPQParameters.end(), parameter) !=
         mOutput.mCapabilities.supportedPQParameters.end();
     capabilities->isGlobal = false;
+    capabilities->pqParamPictureModeCapabilities.clear();
+    if (capabilities->isSupported)
+    {
+        for (const auto& pictureMode : mOutput.mCapabilities.pictureModeCapabilities)
+        {
+            PQParameterCapabilities::PQParamPictureModeCapabilities pqPictureMode;
+            pqPictureMode.pictureMode = pictureMode.pictureMode;
+            for (const auto& dynamicRange : pictureMode.dynamicRangeCapabilities)
+            {
+                PQParameterCapabilities::PQParamPictureModeCapabilities::PQParamDynamicRangeCapabilities pqDynamicRange;
+                pqDynamicRange.dynamicRange = dynamicRange.dynamicRange;
+                pqDynamicRange.supportedAVSources = dynamicRange.supportedAVSources;
+                pqPictureMode.pqParamDynamicRangeCapabilities.push_back(pqDynamicRange);
+            }
+            capabilities->pqParamPictureModeCapabilities.push_back(pqPictureMode);
+        }
+    }
     return Status::ok();
 }
 

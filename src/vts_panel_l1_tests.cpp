@@ -455,7 +455,10 @@ UT_ADD_TEST(VTS_L1_PANEL, videoSourceAndVideoProperties_pos)
     android::sp<IPanelOutputController> controller;
     UT_ASSERT_TRUE_FATAL(openStarted(controller));
     const PictureModeConfiguration pictureMode = panelFirstPictureMode(mCapabilities);
-    Status status = controller->setVideoSourceOverride(pictureMode.source);
+    PanelSource originalOverride;
+    Status status = controller->getVideoSourceOverride(&originalOverride);
+    UT_ASSERT_TRUE_FATAL(status.isOk());
+    status = controller->setVideoSourceOverride(pictureMode.source);
     UT_ASSERT_TRUE_FATAL(status.isOk());
 
     PanelSource overrideSource;
@@ -476,6 +479,8 @@ UT_ADD_TEST(VTS_L1_PANEL, videoSourceAndVideoProperties_pos)
     status = controller->getVideoResolution(&resolution);
     UT_ASSERT_TRUE_FATAL(status.isOk());
     UT_ASSERT_EQUAL(resolution.size(), 2);
+    status = controller->setVideoSourceOverride(originalOverride);
+    UT_ASSERT_TRUE_FATAL(status.isOk());
     stopClose(controller);
 }
 

@@ -45,6 +45,7 @@ UT_CORE_VERSION="${UT_CORE_VERSION:-}"
 TARGET="${TARGET:-linux}"
 BINDER_SOURCE_DIR="${BINDER_SOURCE_DIR:-${BINDER_TOOLCHAIN_ROOT:-${DEFAULT_BINDER_TOOLCHAIN_ROOT}}}"
 BINDER_TOOLCHAIN_ROOT="${BINDER_TOOLCHAIN_ROOT:-${BINDER_SOURCE_DIR}}"
+BINDER_SDK_DIR_FROM_ENV="${BINDER_SDK_DIR:-}"
 BINDER_SDK_DIR="${BINDER_SDK_DIR:-${HALIF_OUT_DIR}/target}"
 BINDER_SDK_INCLUDE_DIR="${BINDER_SDK_INCLUDE_DIR:-${HALIF_OUT_DIR}/build}"
 LINUX_BINDER_OUT_DIR="${LINUX_BINDER_OUT_DIR:-}"
@@ -68,8 +69,144 @@ checkout_halif_repo()
         https://github.com/rdkcentral/rdk-halif-aidl.git "${RDK_HAL_DIR}"
 }
 
+stage_prebuilt_binder_sdk()
+{
+    local src="$1"
+    local src_include="${src}/include/binder_sdk"
+
+    [ -d "${src_include}" ] || src_include="${src}/include"
+    install -d "${BINDER_SDK_DIR}/lib/binder" \
+        "${BINDER_SDK_INCLUDE_DIR}/include/binder_sdk"
+    if [ ! "${src}/lib/binder" -ef "${BINDER_SDK_DIR}/lib/binder" ]; then
+        cp -a "${src}/lib/binder/." "${BINDER_SDK_DIR}/lib/binder/"
+    fi
+    if [ -d "${src_include}" ] &&
+       [ ! "${src_include}" -ef "${BINDER_SDK_INCLUDE_DIR}/include/binder_sdk" ]; then
+        cp -a "${src_include}/." "${BINDER_SDK_INCLUDE_DIR}/include/binder_sdk/"
+    fi
+    touch "${BINDER_SDK_DIR}/.arm_sdk_ready"
+}
+
+build_arm_binder()
+{
+    local binder_build_dir="${BUILD_DIR}/binder-arm"
+    local toolchain_file="${binder_build_dir}/arm-cross.cmake"
+    local cc_bin cxx_bin cc_flags cxx_flags
+
+    if [ ! -f "${BINDER_TOOLCHAIN_ROOT}/CMakeLists.txt" ]; then
+        echo -e "${BOLD}${RED}linux_binder_idl sources not found at ${BINDER_TOOLCHAIN_ROOT}.${RESET}"
+        exit 1
+    fi
+    if [ -z "${CC:-}" ] || [ -z "${CXX:-}" ]; then
+        echo -e "${BOLD}${RED}CC/CXX not set for ARM binder build. Source the cross-toolchain environment or set BINDER_SDK_DIR to a prebuilt Binder SDK.${RESET}"
+        exit 1
+    fi
+
+    cc_bin=$(echo "${CC}" | awk '{print $1}')
+    cxx_bin=$(echo "${CXX}" | awk '{print $1}')
+    cc_flags=$(echo "${CC}" | cut -d' ' -f2-)
+    cxx_flags=$(echo "${CXX}" | cut -d' ' -f2-)
+
+    mkdir -p "${binder_build_dir}"
+    cat > "${toolchain_file}" <<TOOLCHAIN_EOF
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR arm)
+set(CMAKE_C_COMPILER   "${cc_bin}")
+set(CMAKE_CXX_COMPILER "${cxx_bin}")
+set(CMAKE_C_FLAGS_INIT   "${cc_flags} ${CFLAGS:-}")
+set(CMAKE_CXX_FLAGS_INIT "${cxx_flags} ${CXXFLAGS:-}")
+set(CMAKE_EXE_LINKER_FLAGS_INIT    "${LDFLAGS:-}")
+set(CMAKE_SHARED_LINKER_FLAGS_INIT "${LDFLAGS:-}")
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+TOOLCHAIN_EOF
+
+    echo -e "${BOLD}${GREEN}Cross-compiling ARM binder runtime (BUILD_HOST_AIDL=OFF)...${RESET}"
+    # Subshell keeps the OE variables unset for cmake only; BUILD_ENV_YOCTO must stay OFF.
+    (
+        unset OECORE_NATIVE_SYSROOT OECORE_TARGET_SYSROOT
+        cmake -S "${BINDER_TOOLCHAIN_ROOT}" \
+              -B "${binder_build_dir}" \
+              -DCMAKE_INSTALL_PREFIX="${BINDER_SDK_DIR}" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_HOST_AIDL=OFF \
+              -DBUILD_ENV_YOCTO=OFF \
+              -DCMAKE_TOOLCHAIN_FILE="${toolchain_file}"
+    ) || {
+        echo -e "${BOLD}${RED}ERROR: ARM binder cmake configuration failed.${RESET}"
+        exit 1
+    }
+    cmake --build "${binder_build_dir}" -- -j"$(nproc)" || {
+        echo -e "${BOLD}${RED}ERROR: ARM binder build failed.${RESET}"
+        exit 1
+    }
+    cmake --install "${binder_build_dir}" || {
+        echo -e "${BOLD}${RED}ERROR: ARM binder install failed.${RESET}"
+        exit 1
+    }
+
+    # Reorganise the install tree into the layout install_linux_binder expects.
+    install -d "${BINDER_SDK_DIR}/lib/binder" \
+        "${BINDER_SDK_INCLUDE_DIR}/include/binder_sdk"
+    if [ -d "${BINDER_SDK_DIR}/lib" ]; then
+        find "${BINDER_SDK_DIR}/lib" -maxdepth 1 -name '*.so*' \
+            -exec mv {} "${BINDER_SDK_DIR}/lib/binder/" \;
+    fi
+    if [ -d "${BINDER_SDK_DIR}/include" ]; then
+        find "${BINDER_SDK_DIR}/include" -mindepth 1 -maxdepth 1 \
+            -exec mv {} "${BINDER_SDK_INCLUDE_DIR}/include/binder_sdk/" \;
+        rmdir "${BINDER_SDK_DIR}/include" 2>/dev/null || true
+    fi
+    touch "${BINDER_SDK_DIR}/.arm_sdk_ready" "${BINDER_SDK_DIR}/.sdk_ready"
+    echo -e "${BOLD}${GREEN}ARM Binder SDK installed to ${BINDER_SDK_DIR}${RESET}"
+}
+
+setup_arm_binder_sdk()
+{
+    local oe_usr="${OECORE_TARGET_SYSROOT:-}/usr"
+
+    if [ -f "${BINDER_SDK_DIR}/.arm_sdk_ready" ] && [ -d "${BINDER_SDK_DIR}/lib/binder" ]; then
+        echo -e "${BOLD}${GREEN}ARM Binder SDK already staged at ${BINDER_SDK_DIR}.${RESET}"
+        return
+    fi
+    if [ -n "${BINDER_SDK_DIR_FROM_ENV}" ] && [ -d "${BINDER_SDK_DIR_FROM_ENV}/lib/binder" ]; then
+        echo -e "${BOLD}${GREEN}ARM build: using pre-built Binder SDK at ${BINDER_SDK_DIR_FROM_ENV}${RESET}"
+        stage_prebuilt_binder_sdk "${BINDER_SDK_DIR_FROM_ENV}"
+        return
+    fi
+    if [ -n "${OECORE_TARGET_SYSROOT:-}" ] && [ -d "${oe_usr}/lib/binder" ]; then
+        echo -e "${BOLD}${GREEN}ARM build: using OE sysroot Binder SDK at ${oe_usr}${RESET}"
+        stage_prebuilt_binder_sdk "${oe_usr}"
+        return
+    fi
+
+    echo -e "${BOLD}${GREEN}ARM build: building AIDL host tools with the x86 compiler...${RESET}"
+    # Subshell: the cross variables are unset only for the host build.
+    (
+        unset CC CXX CFLAGS CXXFLAGS LDFLAGS ARCH CMAKE_TOOLCHAIN_FILE
+        unset OECORE_NATIVE_SYSROOT OECORE_TARGET_SYSROOT
+        export M4=/usr/bin/m4
+        cd "${RDK_HAL_DIR}"
+        ./build_binder.sh
+    ) || {
+        echo -e "${BOLD}${RED}ERROR: build_binder.sh (host tools) failed.${RESET}"
+        exit 1
+    }
+
+    # Drop the host-built runtime so the ARM libraries replace it.
+    rm -rf "${BINDER_SDK_DIR}/lib/binder" "${BINDER_SDK_INCLUDE_DIR}/include/binder_sdk"
+    rm -f "${BINDER_SDK_DIR}/.sdk_ready"
+    build_arm_binder
+}
+
 setup_binder_sdk()
 {
+    if [ "${TARGET}" = "arm" ]; then
+        setup_arm_binder_sdk
+        return
+    fi
+
     local aidl_ops="${BINDER_TOOLCHAIN_ROOT}/host/aidl_ops.py"
     local host_aidl="${BINDER_TOOLCHAIN_ROOT}/out/host/bin/aidl"
     local host_aidl_builder="${BINDER_TOOLCHAIN_ROOT}/build-aidl-generator-tool.sh"
@@ -147,6 +284,12 @@ setup_binder_sdk()
 build_halif_modules()
 {
     local component
+
+    # The cross environment trips build_interfaces.sh's host guard; the ARM
+    # binder SDK is already staged by setup_binder_sdk.
+    if [ "${TARGET}" = "arm" ]; then
+        export BINDER_ALLOW_CROSS_ENV=1
+    fi
 
     for component in "${HALIF_COMPONENTS[@]}"; do
         echo -e "${BOLD}${GREEN}Building HALIF component: ${component}${RESET}"
@@ -304,6 +447,7 @@ help()
     echo -e "${BOLD}${CYAN}Usage:${RESET}"
     echo -e "${BOLD}  $0 all                 ${RESET}${YELLOW}Build and package Panel VTS${RESET}"
     echo -e "${BOLD}  $0 TARGET=linux        ${RESET}${YELLOW}Build and package for Linux${RESET}"
+    echo -e "${BOLD}  $0 TARGET=arm          ${RESET}${YELLOW}Build and package for ARM (cross toolchain via CC/CXX)${RESET}"
     echo -e "${BOLD}  $0 clean               ${RESET}${YELLOW}Remove build output${RESET}"
     echo -e "${BOLD}  $0 dist_clean          ${RESET}${YELLOW}Remove build output and checkouts${RESET}"
     echo -e "${BOLD}  $0 help|-h|--help      ${RESET}${YELLOW}Show this help${RESET}"
@@ -312,9 +456,9 @@ help()
 validate_target()
 {
     case "${TARGET}" in
-        linux) ;;
+        linux|arm) ;;
         *)
-            echo -e "${BOLD}${RED}Invalid target '${TARGET}'. This bootstrap supports linux.${RESET}"
+            echo -e "${BOLD}${RED}Invalid target '${TARGET}'. Supported targets: linux, arm.${RESET}"
             exit 2
             ;;
     esac

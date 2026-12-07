@@ -5,6 +5,10 @@
 #include <ut.h>
 #include <utils/StrongPointer.h>
 
+#include <mutex>
+#include <queue>
+#include <utility>
+
 #include "com/rdk/hal/panel/BnPanelOutputControllerListener.h"
 #include "com/rdk/hal/panel/BnPanelOutputEventListener.h"
 #include "com/rdk/hal/panel/IPanelOutput.h"
@@ -33,6 +37,12 @@ public:
     android::binder::Status onVideoResolutionChanged(int32_t width, int32_t height) override;
     android::binder::Status onRefreshRateChanged(double refreshRateHz) override;
     android::binder::Status onStateChanged(State oldState, State newState) override;
+
+    bool getNextStateChange(std::pair<State, State>& stateChange);
+
+private:
+    std::mutex mStateChangeMutex;
+    std::queue<std::pair<State, State>> mStateChangeQueue;
 };
 
 android::sp<IPanelOutputController> panelOpen(const android::sp<PanelOutputControllerListener>& listener);
