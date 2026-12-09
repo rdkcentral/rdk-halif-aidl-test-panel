@@ -50,13 +50,10 @@ XLDFLAGS := -rdynamic -L$(ROOT_DIR)/build/usr/lib -Wl,-rpath-link=$(ROOT_DIR)/bu
 UT_CORE_DIR := $(ROOT_DIR)/ut-core
 export BIN_DIR LIB_DIR BUILD_DIR SRC_DIRS TARGET_EXEC INC_DIRS XLDFLAGS CXXFLAGS
 
-.PHONY: all clean mockservice
-all: $(TARGET_EXEC) mockservice
+.PHONY: all clean
+all: $(TARGET_EXEC)
 $(TARGET_EXEC):
 	$(MAKE) -C $(UT_CORE_DIR) -j $(shell nproc) TARGET=$(TARGET) VARIANT=$(VARIANT)
-mockservice:
-	$(MAKE) -C $(ROOT_DIR)/mockservice TARGET=$(TARGET)
 clean:
 	$(MAKE) -C $(UT_CORE_DIR) -j TARGET=$(TARGET) VARIANT=$(VARIANT) clean
-	$(MAKE) -C $(ROOT_DIR)/mockservice clean
 	rm -rf $(PANEL_TEST_DIR)/*.o $(ROOT_DIR)/test/*.o

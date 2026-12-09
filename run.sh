@@ -45,8 +45,8 @@ if [[ "${USE_MOCK_SERVICE:-0}" == "1" ]]; then
         sleep 1
     fi
 
-    if ! pgrep -f "MockPanelService" >/dev/null; then
-        "${BIN_DIR}/MockPanelService" &
+    if ! pgrep -f "Vendor-Panel" >/dev/null; then
+        "${BIN_DIR}/Vendor-Panel" &
         mock_service_pid=$!
         sleep 1
     fi

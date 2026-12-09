@@ -347,10 +347,16 @@ public:
     }
 
     // A failed assertion can leave the controller open, and the service allows only one open controller.
+    // Calibration mode is disabled first so a failed run does not leak it into later runs.
     void TearDown() override
     {
         if (mOpenController != nullptr)
         {
+            if (mCalibrationEnabled)
+            {
+                bool disabled = false;
+                mOpenController->enableCalibrationMode(false, &disabled);
+            }
             bool stopped = false;
             mOpenController->stop(&stopped);
             bool closed = false;
@@ -383,46 +389,77 @@ protected:
         mOpenController = nullptr;
     }
 
-    // Writes every candidate value for the selector, reads each back, then restores the original value.
-    void verifyWritesAndRestore(const android::sp<IPanelOutputController>& controller,
-        const PQParameterSelector& selector, const PQCap& capability, const PQParameterConfiguration& original)
+    // Records successful transitions so TearDown can restore calibration mode after a failed assertion.
+    Status setCalibrationMode(const android::sp<IPanelOutputController>& controller, bool enabled, bool* result)
+    {
+        Status status = controller->enableCalibrationMode(enabled, result);
+        if (status.isOk() && *result)
+        {
+            mCalibrationEnabled = enabled;
+        }
+        return status;
+    }
+
+    // Writes each candidate value to all selectors in one call, reads them back in one call, then restores the originals.
+    // Batching keeps the Binder round-trip count proportional to candidates rather than selectors x candidates.
+    void verifyBatchWritesAndRestore(const android::sp<IPanelOutputController>& controller,
+        const std::vector<PQParameterSelector>& selectors, const PQCap& capability,
+        const std::vector<PQParameterConfiguration>& originals)
     {
         bool result = false;
         for (const PQValue& candidate : candidateValues(capability))
         {
-            PQParameterConfiguration request;
-            request.selector = selector;
-            request.value = candidate;
+            std::vector<PQParameterConfiguration> requests;
+            for (const PQParameterSelector& selector : selectors)
+            {
+                PQParameterConfiguration request;
+                request.selector = selector;
+                request.value = candidate;
+                requests.push_back(request);
+            }
             ErrorCode errorCode = ErrorCode::INVALID_ARGUMENT;
-            Status status = controller->setPQParameters({request}, &errorCode);
+            Status status = controller->setPQParameters(requests, &errorCode);
             UT_ASSERT_TRUE_FATAL(status.isOk());
             UT_ASSERT_EQUAL_FATAL(errorCode, ErrorCode::SUCCESS);
 
             std::vector<PQParameterConfiguration> readBack;
-            status = controller->getPQParameters({selector}, &readBack, &result);
+            status = controller->getPQParameters(selectors, &readBack, &result);
             UT_ASSERT_TRUE_FATAL(status.isOk());
             UT_ASSERT_TRUE_FATAL(result);
-            UT_ASSERT_EQUAL_FATAL(readBack.size(), 1u);
-            UT_ASSERT_TRUE(sameSelector(readBack.front().selector, selector));
-            UT_ASSERT_TRUE(containsValue(readBack.front().value, candidate));
+            UT_ASSERT_EQUAL_FATAL(readBack.size(), selectors.size());
+            for (size_t index = 0; index < selectors.size(); ++index)
+            {
+                UT_ASSERT_TRUE(sameSelector(readBack[index].selector, selectors[index]));
+                UT_ASSERT_TRUE(containsValue(readBack[index].value, candidate));
+            }
         }
 
         ErrorCode restoreCode = ErrorCode::INVALID_ARGUMENT;
-        Status status = controller->setPQParameters({original}, &restoreCode);
+        Status status = controller->setPQParameters(originals, &restoreCode);
         UT_ASSERT_TRUE_FATAL(status.isOk());
         UT_ASSERT_EQUAL_FATAL(restoreCode, ErrorCode::SUCCESS);
 
         std::vector<PQParameterConfiguration> restored;
-        status = controller->getPQParameters({selector}, &restored, &result);
+        status = controller->getPQParameters(selectors, &restored, &result);
         UT_ASSERT_TRUE_FATAL(status.isOk());
         UT_ASSERT_TRUE_FATAL(result);
-        UT_ASSERT_EQUAL_FATAL(restored.size(), 1u);
-        UT_ASSERT_TRUE(containsValue(restored.front().value, original.value));
+        UT_ASSERT_EQUAL_FATAL(restored.size(), selectors.size());
+        for (size_t index = 0; index < selectors.size(); ++index)
+        {
+            UT_ASSERT_TRUE(containsValue(restored[index].value, originals[index].value));
+        }
+    }
+
+    void verifyWritesAndRestore(const android::sp<IPanelOutputController>& controller,
+        const PQParameterSelector& selector, const PQCap& capability, const PQParameterConfiguration& original)
+    {
+        verifyBatchWritesAndRestore(controller, {selector}, capability, {original});
     }
 
     Capabilities mCapabilities;
     android::sp<PanelOutputControllerListener> mControllerListener;
     android::sp<IPanelOutputController> mOpenController;
+    bool mCalibrationEnabled = false;
 };
 
 /**
@@ -450,7 +487,7 @@ protected:
  * |06|Read state change events|Listener queue|STARTED→STOPPING then STOPPING→STOPPED|Stop notifications|@n
  * |07|Close and unregister|Controller and listener|Cleanup succeeds|Cleanup|@n
  */
-UT_ADD_TEST(VTS_L2_PANEL, lifecycleStateTransitions_pos)
+UT_ADD_TEST(VTS_L2_PANEL, lifecycleStateTransitions)
 {
     android::sp<PanelOutputEventListener> eventListener = new PanelOutputEventListener();
     bool registered = false;
@@ -516,7 +553,7 @@ UT_ADD_TEST(VTS_L2_PANEL, lifecycleStateTransitions_pos)
  * |04|Set enabled to false, then read|false|Set succeeds and getEnabled returns false|Disable path|@n
  * |05|Restore initial state and close|Initial value|Original value restored and cleanup succeeds|Cleanup|@n
  */
-UT_ADD_TEST(VTS_L2_PANEL, enabledState_pos)
+UT_ADD_TEST(VTS_L2_PANEL, enabledState)
 {
     android::sp<IPanelOutputController> controller;
     UT_ASSERT_TRUE_FATAL(openStarted(controller));
@@ -565,7 +602,7 @@ UT_ADD_TEST(VTS_L2_PANEL, enabledState_pos)
  * |05|Get picture modes in reversed order|All tuples reversed|Entries are returned in the requested order with all fields matching|Ordering|@n
  * |06|Restore original mode and close|Original configuration|Cleanup succeeds|Cleanup|@n
  */
-UT_ADD_TEST(VTS_L2_PANEL, pictureModeConfiguration_pos)
+UT_ADD_TEST(VTS_L2_PANEL, pictureModeConfiguration)
 {
     android::sp<IPanelOutputController> controller;
     UT_ASSERT_TRUE_FATAL(openStarted(controller));
@@ -645,7 +682,7 @@ UT_ADD_TEST(VTS_L2_PANEL, pictureModeConfiguration_pos)
  * |05|Restore original value|Original configuration|Restored value matches original|Cleanup|@n
  * |06|Close controller|Controller|Cleanup succeeds|Cleanup|@n
  */
-UT_ADD_TEST(VTS_L2_PANEL, pqCapabilitiesAndValues_pos)
+UT_ADD_TEST(VTS_L2_PANEL, pqCapabilitiesAndValues)
 {
     android::sp<IPanelOutputController> controller;
     UT_ASSERT_TRUE_FATAL(openStarted(controller));
@@ -697,9 +734,22 @@ UT_ADD_TEST(VTS_L2_PANEL, pqCapabilitiesAndValues_pos)
         UT_ASSERT_TRUE(sameSelector(defaults[index].selector, selectors[index]));
     }
 
-    for (size_t index = 0; index < selectors.size(); ++index)
+    for (size_t parameterIndex = 0; parameterIndex < parameters.size(); ++parameterIndex)
     {
-        verifyWritesAndRestore(controller, selectors[index], capabilities[selectorParameter[index]], current[index]);
+        std::vector<PQParameterSelector> parameterSelectors;
+        std::vector<PQParameterConfiguration> parameterOriginals;
+        for (size_t index = 0; index < selectors.size(); ++index)
+        {
+            if (selectorParameter[index] == parameterIndex)
+            {
+                parameterSelectors.push_back(selectors[index]);
+                parameterOriginals.push_back(current[index]);
+            }
+        }
+        if (!parameterSelectors.empty())
+        {
+            verifyBatchWritesAndRestore(controller, parameterSelectors, capabilities[parameterIndex], parameterOriginals);
+        }
     }
 
     stopClose(controller);
@@ -730,7 +780,7 @@ UT_ADD_TEST(VTS_L2_PANEL, pqCapabilitiesAndValues_pos)
  * |05|Toggle frame-rate matching|!current, then current|Each set returns true and read-back matches|FRM path|@n
  * |06|Restore original refresh rate and close|Original rate|Restore succeeds and cleanup succeeds|Cleanup|@n
  */
-UT_ADD_TEST(VTS_L2_PANEL, refreshRateAndFrameRateMatching_pos)
+UT_ADD_TEST(VTS_L2_PANEL, refreshRateAndFrameRateMatching)
 {
     android::sp<IPanelOutputController> controller;
     UT_ASSERT_TRUE_FATAL(openStarted(controller));
@@ -814,7 +864,7 @@ UT_ADD_TEST(VTS_L2_PANEL, refreshRateAndFrameRateMatching_pos)
  * |04|Read active video source, dynamic range, frame rate and resolution|Controller|Calls succeed; source type is non-empty; frame rate and resolution are two values each|Video state|@n
  * |05|Restore default override and close|AUTO|Override matches the original and cleanup succeeds|Cleanup|@n
  */
-UT_ADD_TEST(VTS_L2_PANEL, videoSourceOverride_pos)
+UT_ADD_TEST(VTS_L2_PANEL, videoSourceOverride)
 {
     android::sp<IPanelOutputController> controller;
     UT_ASSERT_TRUE_FATAL(openStarted(controller));
@@ -891,7 +941,7 @@ UT_ADD_TEST(VTS_L2_PANEL, videoSourceOverride_pos)
  * |05|Disable calibration mode, then repeat the disable|false, false|First returns true and mode is disabled; repeat returns false and mode stays disabled|Restore state|@n
  * |06|Close controller|Controller|Cleanup succeeds|Cleanup|@n
  */
-UT_ADD_TEST(VTS_L2_PANEL, calibrationMode_pos)
+UT_ADD_TEST(VTS_L2_PANEL, calibrationMode)
 {
     android::sp<IPanelOutputController> controller;
     UT_ASSERT_TRUE_FATAL(openStarted(controller));
@@ -902,14 +952,14 @@ UT_ADD_TEST(VTS_L2_PANEL, calibrationMode_pos)
     UT_ASSERT_FALSE_FATAL(mode);
 
     bool result = false;
-    status = controller->enableCalibrationMode(true, &result);
+    status = setCalibrationMode(controller, true, &result);
     UT_ASSERT_TRUE_FATAL(status.isOk());
     UT_ASSERT_TRUE_FATAL(result);
     status = controller->getCalibrationMode(&mode);
     UT_ASSERT_TRUE_FATAL(status.isOk());
     UT_ASSERT_TRUE(mode);
 
-    status = controller->enableCalibrationMode(true, &result);
+    status = setCalibrationMode(controller, true, &result);
     UT_ASSERT_TRUE_FATAL(status.isOk());
     UT_ASSERT_FALSE(result);
     status = controller->getCalibrationMode(&mode);
@@ -923,26 +973,31 @@ UT_ADD_TEST(VTS_L2_PANEL, calibrationMode_pos)
         PQCap capability;
         status = controller->getPQParameterCapabilities(parameter, &capability);
         UT_ASSERT_TRUE_FATAL(status.isOk());
+        std::vector<PQParameterSelector> selectors;
         for (const PictureModeConfiguration& configuration : advertisedConfigurations(capability))
         {
-            const PQParameterSelector selector = makeSelector(parameter, configuration);
-            std::vector<PQParameterConfiguration> original;
-            status = controller->getPQParameters({selector}, &original, &result);
-            UT_ASSERT_TRUE_FATAL(status.isOk());
-            UT_ASSERT_TRUE_FATAL(result);
-            UT_ASSERT_EQUAL_FATAL(original.size(), 1u);
-            verifyWritesAndRestore(controller, selector, capability, original.front());
+            selectors.push_back(makeSelector(parameter, configuration));
         }
+        if (selectors.empty())
+        {
+            continue;
+        }
+        std::vector<PQParameterConfiguration> originals;
+        status = controller->getPQParameters(selectors, &originals, &result);
+        UT_ASSERT_TRUE_FATAL(status.isOk());
+        UT_ASSERT_TRUE_FATAL(result);
+        UT_ASSERT_EQUAL_FATAL(originals.size(), selectors.size());
+        verifyBatchWritesAndRestore(controller, selectors, capability, originals);
     }
 
-    status = controller->enableCalibrationMode(false, &result);
+    status = setCalibrationMode(controller, false, &result);
     UT_ASSERT_TRUE_FATAL(status.isOk());
     UT_ASSERT_TRUE_FATAL(result);
     status = controller->getCalibrationMode(&mode);
     UT_ASSERT_TRUE_FATAL(status.isOk());
     UT_ASSERT_FALSE(mode);
 
-    status = controller->enableCalibrationMode(false, &result);
+    status = setCalibrationMode(controller, false, &result);
     UT_ASSERT_TRUE_FATAL(status.isOk());
     UT_ASSERT_FALSE(result);
     status = controller->getCalibrationMode(&mode);

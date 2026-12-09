@@ -33,7 +33,6 @@ declare -r UT_CORE_DIR="${TOP}/ut-core"
 declare -r BUILD_DIR="${TOP}/build"
 declare -r BUILD_INSTALL_PREFIX="${BUILD_DIR}/usr"
 declare -r INSTALL_PATH="${BUILD_DIR}/bin"
-declare -r MOCK_SERVICE_DIR="${TOP}/mockservice"
 declare -r RDK_HAL_DIR="${TOP}/rdk-halif-aidl"
 declare -r HALIF_OUT_DIR="${RDK_HAL_DIR}/out"
 declare -r HALIF_LIB_DIR="${HALIF_OUT_DIR}/target/lib/rdk-halif-aidl"
@@ -388,7 +387,7 @@ build_ut_core()
 
 build_panel_test()
 {
-    rm -f "${TOP}"/src/*.o "${TOP}"/test/*.o "${MOCK_SERVICE_DIR}"/src/*.o
+    rm -f "${TOP}"/src/*.o "${TOP}"/test/*.o
     make -j"$(nproc)" -C "${TOP}" TARGET="${TARGET}"
 }
 
@@ -429,7 +428,7 @@ install_test()
 clean_test()
 {
     rm -rf "${BUILD_DIR}"
-    rm -f "${TOP}"/src/*.o "${TOP}"/test/*.o "${MOCK_SERVICE_DIR}"/src/*.o
+    rm -f "${TOP}"/src/*.o "${TOP}"/test/*.o
     echo -e "${BOLD}${GREEN}Clean completed.${RESET}"
 }
 
