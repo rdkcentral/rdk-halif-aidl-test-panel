@@ -38,7 +38,24 @@ public:
         PANEL_GET_CAPABILITIES(mCapabilities);
     }
 
-    void TearDown() override {}
+    // Restores calibration mode and closes any controller left open by a failed assertion,
+    // so later runs do not inherit the state.
+    void TearDown() override
+    {
+        if (mOpenController != nullptr)
+        {
+            if (mCalibrationEnabled)
+            {
+                bool disabled = false;
+                mOpenController->enableCalibrationMode(false, &disabled);
+            }
+            bool stopped = false;
+            mOpenController->stop(&stopped);
+            bool closed = false;
+            gPanelOutput->close(mOpenController, &closed);
+            mOpenController = nullptr;
+        }
+    }
 
 protected:
     bool openStarted(android::sp<IPanelOutputController>& controller)
@@ -49,6 +66,7 @@ protected:
         {
             return false;
         }
+        mOpenController = controller;
         bool started = false;
         status = controller->start(&started);
         return status.isOk() && started;
@@ -60,10 +78,50 @@ protected:
         PANEL_STOP_SUCCESS(controller, stopped);
         bool closed = false;
         PANEL_CLOSE_SUCCESS(controller, closed);
+        mOpenController = nullptr;
+    }
+
+    // Records successful transitions so TearDown can restore calibration mode after a failed assertion.
+    Status setCalibrationMode(const android::sp<IPanelOutputController>& controller, bool enabled, bool* result)
+    {
+        Status status = controller->enableCalibrationMode(enabled, result);
+        if (status.isOk() && *result)
+        {
+            mCalibrationEnabled = enabled;
+        }
+        return status;
+    }
+
+    void expectException(const Status& status, int32_t exception)
+    {
+        UT_ASSERT_FALSE(status.isOk());
+        UT_ASSERT_EQUAL(status.exceptionCode(), exception);
+    }
+
+    // Opens the controller without starting it, for state-gating negative tests.
+    bool openStopped(android::sp<IPanelOutputController>& controller)
+    {
+        mControllerListener = new PanelOutputControllerListener();
+        Status status = gPanelOutput->open(mControllerListener, &controller);
+        if (!status.isOk() || controller == nullptr)
+        {
+            return false;
+        }
+        mOpenController = controller;
+        return true;
+    }
+
+    void closeStopped(const android::sp<IPanelOutputController>& controller)
+    {
+        bool closed = false;
+        PANEL_CLOSE_SUCCESS(controller, closed);
+        mOpenController = nullptr;
     }
 
     Capabilities mCapabilities;
     android::sp<PanelOutputControllerListener> mControllerListener;
+    android::sp<IPanelOutputController> mOpenController;
+    bool mCalibrationEnabled = false;
 };
 
 /**
@@ -125,6 +183,35 @@ UT_ADD_TEST(VTS_L1_PANEL, getCapabilities_pos)
 }
 
 /**
+ * @brief Validates that capability lists do not advertise unsupported values.
+ *
+ * **Test Group ID:** 01@n
+ * **Test Case ID:** 012@n
+ * **Priority:** High@n
+ *
+ * **Pre-Conditions:** Panel HAL is initialized and the Panel HFP is loaded. AISR is not listed in the HFP.@n
+ * **Dependencies:** gPanel_hfp and getCapabilities().@n
+ * **User Interaction:** None@n
+ *
+ * **Test Procedure:**@n
+ * | Step | Action | Input | Expected Result | Remarks |@n
+ * |01|Confirm AISR is absent from the HFP|HFP PQ list|AISR is absent|Precondition|@n
+ * |02|Check advertised PQ parameters|PQParameter::AISR|AISR is not advertised|Negative capability|@n
+ * |03|Check advertised refresh rates|-1.0 Hz|Rate is not advertised|Negative capability|@n
+ * |04|Check advertised source families|Unknown source type|Source type is not advertised|Negative capability|@n
+ */
+UT_ADD_TEST(VTS_L1_PANEL, getCapabilities_neg)
+{
+    UT_ASSERT_TRUE_FATAL(std::find(gPanel_hfp.supportedPQParameters.begin(),
+        gPanel_hfp.supportedPQParameters.end(), PQParameter::AISR) == gPanel_hfp.supportedPQParameters.end());
+    UT_ASSERT_TRUE(std::find(mCapabilities.supportedPQParameters.begin(),
+        mCapabilities.supportedPQParameters.end(), PQParameter::AISR) == mCapabilities.supportedPQParameters.end());
+    UT_ASSERT_TRUE(std::find(mCapabilities.supportedRefreshRatesHz.begin(),
+        mCapabilities.supportedRefreshRatesHz.end(), -1.0) == mCapabilities.supportedRefreshRatesHz.end());
+    UT_ASSERT_FALSE(panelHasSourceType(mCapabilities.supportedAVSources, "NOT_A_SOURCE"));
+}
+
+/**
  * @brief Validates Panel event-listener registration lifecycle.
  *
  * This test ensures a listener is registered once, duplicate registration is
@@ -161,6 +248,35 @@ UT_ADD_TEST(VTS_L1_PANEL, registerAndUnregisterListener_pos)
     status = gPanelOutput->unregisterListener(listener, &unregistered);
     UT_ASSERT_TRUE_FATAL(status.isOk());
     UT_ASSERT_TRUE(unregistered);
+}
+
+/**
+ * @brief Validates rejected listener registration and unregistration.
+ *
+ * **Test Group ID:** 01@n
+ * **Test Case ID:** 013@n
+ * **Priority:** High@n
+ *
+ * **Pre-Conditions:** Panel HAL is initialized.@n
+ * **Dependencies:** gPanelOutput must be valid.@n
+ * **User Interaction:** None@n
+ *
+ * **Test Procedure:**@n
+ * | Step | Action | Input | Expected Result | Remarks |@n
+ * |01|Register a null listener|nullptr|EX_NULL_POINTER is returned|Invalid input|@n
+ * |02|Unregister a listener that was never registered|Listener|Call succeeds and returns false|Not found|@n
+ */
+UT_ADD_TEST(VTS_L1_PANEL, registerAndUnregisterListener_neg)
+{
+    bool registered = true;
+    Status status = gPanelOutput->registerListener(android::sp<IPanelOutputEventListener>(), &registered);
+    expectException(status, Status::EX_NULL_POINTER);
+
+    android::sp<PanelOutputEventListener> listener = new PanelOutputEventListener();
+    bool unregistered = true;
+    status = gPanelOutput->unregisterListener(listener, &unregistered);
+    UT_ASSERT_TRUE_FATAL(status.isOk());
+    UT_ASSERT_FALSE(unregistered);
 }
 
 /**
@@ -205,10 +321,12 @@ UT_ADD_TEST(VTS_L1_PANEL, openStartGetStateStopClose_pos)
  * @brief Validates invalid Panel controller lifecycle requests.
  *
  * This test verifies that stop() from STOPPED and start() from STARTED fail
- * with EX_ILLEGAL_STATE.
+ * with EX_ILLEGAL_STATE, a second open is rejected while exclusively owned, and
+ * close() is rejected while STARTED. A stale controller close reports false, and
+ * null listener or controller arguments report EX_NULL_POINTER.
  *
  * **Test Group ID:** 01@n
- * **Test Case ID:** 004@n
+ * **Test Case ID:** 011@n
  * **Priority:** High@n
  *
  * **Pre-Conditions:** Panel HAL is initialized and not exclusively open.@n
@@ -220,13 +338,26 @@ UT_ADD_TEST(VTS_L1_PANEL, openStartGetStateStopClose_pos)
  * |01|Open controller|Controller listener|Controller is returned in STOPPED state|Setup|@n
  * |02|Call stop()|STOPPED controller|EX_ILLEGAL_STATE|Invalid transition|@n
  * |03|Start controller and call start() again|STARTED controller|EX_ILLEGAL_STATE|Invalid transition|@n
- * |04|Stop and close|Controller|Cleanup succeeds|Cleanup|@n
+ * |04|Open again|Second listener|EX_ILLEGAL_STATE|Exclusive ownership|@n
+ * |05|Close while STARTED|Controller|EX_ILLEGAL_STATE|Invalid state|@n
+ * |06|Stop and close|Controller|Cleanup succeeds|Cleanup|@n
+ * |07|Close the same controller again|Stale controller|Call succeeds and returns false|Stale handle|@n
+ * |08|Open with a null listener|nullptr|EX_NULL_POINTER is returned|Invalid input|@n
+ * |09|Close a null controller|nullptr|EX_NULL_POINTER is returned|Invalid input|@n
  */
-UT_ADD_TEST(VTS_L1_PANEL, startAndStopInvalidState_neg)
+UT_ADD_TEST(VTS_L1_PANEL, openStartGetStateStopClose_neg)
 {
+    android::sp<IPanelOutputController> nullController;
+    android::sp<PanelOutputControllerListener> nullListener;
+    android::sp<IPanelOutputController> unopened;
+    expectException(gPanelOutput->open(nullListener, &unopened), Status::EX_NULL_POINTER);
+    bool nullClosed = true;
+    expectException(gPanelOutput->close(nullController, &nullClosed), Status::EX_NULL_POINTER);
+
     mControllerListener = new PanelOutputControllerListener();
     android::sp<IPanelOutputController> controller;
     PANEL_OPEN_SUCCESS(mControllerListener, controller);
+    mOpenController = controller;
 
     bool stopped = true;
     PANEL_STOP_FAILURE(controller, stopped, Status::EX_ILLEGAL_STATE);
@@ -235,7 +366,19 @@ UT_ADD_TEST(VTS_L1_PANEL, startAndStopInvalidState_neg)
     PANEL_START_SUCCESS(controller, started);
     started = true;
     PANEL_START_FAILURE(controller, started, Status::EX_ILLEGAL_STATE);
+
+    android::sp<PanelOutputControllerListener> secondListener = new PanelOutputControllerListener();
+    android::sp<IPanelOutputController> second;
+    PANEL_OPEN_FAILURE(secondListener, second, Status::EX_ILLEGAL_STATE);
+    UT_ASSERT_TRUE(second == nullptr);
+
+    bool closed = true;
+    expectException(gPanelOutput->close(controller, &closed), Status::EX_ILLEGAL_STATE);
+
     stopClose(controller);
+    Status status = gPanelOutput->close(controller, &closed);
+    UT_ASSERT_TRUE_FATAL(status.isOk());
+    UT_ASSERT_FALSE(closed);
 }
 
 /**
@@ -277,6 +420,34 @@ UT_ADD_TEST(VTS_L1_PANEL, enabledState_pos)
     status = controller->setEnabled(enabled);
     UT_ASSERT_TRUE(status.isOk());
     stopClose(controller);
+}
+
+/**
+ * @brief Validates that enabled-state APIs are rejected while the controller is STOPPED.
+ *
+ * **Test Group ID:** 01@n
+ * **Test Case ID:** 014@n
+ * **Priority:** High@n
+ *
+ * **Pre-Conditions:** Panel HAL is initialized and the controller is opened but not started.@n
+ * **Dependencies:** IPanelOutputController enabled-state APIs.@n
+ * **User Interaction:** None@n
+ *
+ * **Test Procedure:**@n
+ * | Step | Action | Input | Expected Result | Remarks |@n
+ * |01|Open controller|Controller listener|Controller is STOPPED|Setup|@n
+ * |02|Get enabled state|Controller|EX_ILLEGAL_STATE is returned|Invalid state|@n
+ * |03|Set enabled state|true|EX_ILLEGAL_STATE is returned|Invalid state|@n
+ * |04|Close controller|Controller|Close succeeds|Cleanup|@n
+ */
+UT_ADD_TEST(VTS_L1_PANEL, enabledState_neg)
+{
+    android::sp<IPanelOutputController> controller;
+    UT_ASSERT_TRUE_FATAL(openStopped(controller));
+    bool enabled = false;
+    expectException(controller->getEnabled(&enabled), Status::EX_ILLEGAL_STATE);
+    expectException(controller->setEnabled(true), Status::EX_ILLEGAL_STATE);
+    closeStopped(controller);
 }
 
 /**
@@ -325,6 +496,61 @@ UT_ADD_TEST(VTS_L1_PANEL, pictureModes_pos)
     status = controller->setPictureModes(returned, &result);
     UT_ASSERT_TRUE(status.isOk());
     UT_ASSERT_TRUE(result);
+    stopClose(controller);
+}
+
+/**
+ * @brief Validates that picture-mode APIs reject STOPPED use and empty lists.
+ *
+ * **Test Group ID:** 01@n
+ * **Test Case ID:** 015@n
+ * **Priority:** High@n
+ *
+ * **Pre-Conditions:** Panel controller can be opened, started, and exposes a picture-mode context.@n
+ * **Dependencies:** getPictureModes(), getDefaultPictureModes(), setPictureModes().@n
+ * **User Interaction:** None@n
+ *
+ * **Test Procedure:**@n
+ * | Step | Action | Input | Expected Result | Remarks |@n
+ * |01|Open controller without starting it|Valid picture mode|Controller is STOPPED|Setup|@n
+ * |02|Call each picture-mode API|Valid picture mode|EX_ILLEGAL_STATE is returned|Invalid state|@n
+ * |03|Close controller|Controller|Close succeeds|Cleanup|@n
+ * |04|Open and start controller|N/A|Controller is STARTED|Setup|@n
+ * |05|Call each picture-mode API|Empty list|EX_ILLEGAL_ARGUMENT is returned|Invalid input|@n
+ * |06|Stop and close|Controller|Cleanup succeeds|Cleanup|@n
+ */
+UT_ADD_TEST(VTS_L1_PANEL, pictureModes_neg)
+{
+    const PictureModeConfiguration pictureMode = panelFirstPictureMode(mCapabilities);
+    const std::vector<PictureModeConfiguration> pictureModes {pictureMode};
+    std::vector<PictureModeConfiguration> returnedModes;
+    bool result = false;
+
+    android::sp<IPanelOutputController> controller;
+    UT_ASSERT_TRUE_FATAL(openStopped(controller));
+    expectException(controller->getPictureModes(pictureModes, &returnedModes, &result),
+        Status::EX_ILLEGAL_STATE);
+    expectException(controller->getDefaultPictureModes(pictureModes, &returnedModes, &result),
+        Status::EX_ILLEGAL_STATE);
+    expectException(controller->setPictureModes(pictureModes, &result), Status::EX_ILLEGAL_STATE);
+    closeStopped(controller);
+
+    UT_ASSERT_TRUE_FATAL(openStarted(controller));
+    const std::vector<PictureModeConfiguration> emptyModes;
+    expectException(controller->getPictureModes(emptyModes, &returnedModes, &result),
+        Status::EX_ILLEGAL_ARGUMENT);
+    expectException(controller->getDefaultPictureModes(emptyModes, &returnedModes, &result),
+        Status::EX_ILLEGAL_ARGUMENT);
+    expectException(controller->setPictureModes(emptyModes, &result), Status::EX_ILLEGAL_ARGUMENT);
+
+    PictureModeConfiguration invalidRange = pictureMode;
+    invalidRange.dynamicRange = static_cast<DynamicRange>(99);
+    const std::vector<PictureModeConfiguration> invalidModes {invalidRange};
+    expectException(controller->getPictureModes(invalidModes, &returnedModes, &result),
+        Status::EX_ILLEGAL_ARGUMENT);
+    expectException(controller->getDefaultPictureModes(invalidModes, &returnedModes, &result),
+        Status::EX_ILLEGAL_ARGUMENT);
+    expectException(controller->setPictureModes(invalidModes, &result), Status::EX_ILLEGAL_ARGUMENT);
     stopClose(controller);
 }
 
@@ -390,6 +616,78 @@ UT_ADD_TEST(VTS_L1_PANEL, pqParametersAndCapabilities_pos)
 }
 
 /**
+ * @brief Validates PQ parameter APIs reject STOPPED use, empty lists, and unsupported parameters.
+ *
+ * **Test Group ID:** 01@n
+ * **Test Case ID:** 016@n
+ * **Priority:** High@n
+ *
+ * **Pre-Conditions:** Panel controller can be opened and started. AISR is not listed in the HFP.@n
+ * **Dependencies:** getPQParameters(), getDefaultPQParameters(), setPQParameters(), getPQParameterCapabilities().@n
+ * **User Interaction:** None@n
+ *
+ * **Test Procedure:**@n
+ * | Step | Action | Input | Expected Result | Remarks |@n
+ * |01|Open controller without starting it|Valid selector|Controller is STOPPED|Setup|@n
+ * |02|Call PQ read and write APIs|Valid selector|EX_ILLEGAL_STATE is returned|Invalid state|@n
+ * |03|Close controller|Controller|Close succeeds|Cleanup|@n
+ * |04|Open and start controller|N/A|Controller is STARTED|Setup|@n
+ * |05|Call PQ read and write APIs|Empty lists|EX_ILLEGAL_ARGUMENT is returned|Invalid input|@n
+ * |06|Get capabilities for AISR|PQParameter::AISR|Call succeeds, parameter echoed, isSupported is false|Unsupported parameter|@n
+ * |07|Stop and close|Controller|Cleanup succeeds|Cleanup|@n
+ */
+UT_ADD_TEST(VTS_L1_PANEL, pqParametersAndCapabilities_neg)
+{
+    const PictureModeConfiguration pictureMode = panelFirstPictureMode(mCapabilities);
+    const PQParameterSelector selector = panelFirstPQSelector(mCapabilities, pictureMode);
+    const std::vector<PQParameterSelector> selectors {selector};
+    std::vector<PQParameterConfiguration> values;
+    PQParameterCapabilities capabilities;
+    ErrorCode errorCode = ErrorCode::SUCCESS;
+    bool result = false;
+
+    android::sp<IPanelOutputController> controller;
+    UT_ASSERT_TRUE_FATAL(openStopped(controller));
+    expectException(controller->getPQParameters(selectors, &values, &result), Status::EX_ILLEGAL_STATE);
+    expectException(controller->getDefaultPQParameters(selectors, &values, &result), Status::EX_ILLEGAL_STATE);
+    expectException(controller->getPQParameterCapabilities(selector.pqParameter, &capabilities),
+        Status::EX_ILLEGAL_STATE);
+    PQParameterConfiguration stoppedConfiguration;
+    stoppedConfiguration.selector = selector;
+    const std::vector<PQParameterConfiguration> stoppedValues {stoppedConfiguration};
+    expectException(controller->setPQParameters(stoppedValues, &errorCode), Status::EX_ILLEGAL_STATE);
+    closeStopped(controller);
+
+    UT_ASSERT_TRUE_FATAL(openStarted(controller));
+    const std::vector<PQParameterSelector> emptySelectors;
+    const std::vector<PQParameterConfiguration> emptyValues;
+    expectException(controller->getPQParameters(emptySelectors, &values, &result), Status::EX_ILLEGAL_ARGUMENT);
+    expectException(controller->getDefaultPQParameters(emptySelectors, &values, &result),
+        Status::EX_ILLEGAL_ARGUMENT);
+    expectException(controller->setPQParameters(emptyValues, &errorCode), Status::EX_ILLEGAL_ARGUMENT);
+
+    PQParameterSelector invalidParameter = selector;
+    invalidParameter.pqParameter = static_cast<PQParameter>(99);
+    const std::vector<PQParameterSelector> invalidSelectors {invalidParameter};
+    expectException(controller->getPQParameters(invalidSelectors, &values, &result),
+        Status::EX_ILLEGAL_ARGUMENT);
+    expectException(controller->getDefaultPQParameters(invalidSelectors, &values, &result),
+        Status::EX_ILLEGAL_ARGUMENT);
+    PQParameterConfiguration invalidConfiguration;
+    invalidConfiguration.selector = invalidParameter;
+    const std::vector<PQParameterConfiguration> invalidValues {invalidConfiguration};
+    expectException(controller->setPQParameters(invalidValues, &errorCode), Status::EX_ILLEGAL_ARGUMENT);
+
+    UT_ASSERT_TRUE_FATAL(std::find(gPanel_hfp.supportedPQParameters.begin(),
+        gPanel_hfp.supportedPQParameters.end(), PQParameter::AISR) == gPanel_hfp.supportedPQParameters.end());
+    Status status = controller->getPQParameterCapabilities(PQParameter::AISR, &capabilities);
+    UT_ASSERT_TRUE_FATAL(status.isOk());
+    UT_ASSERT_EQUAL(capabilities.pqParameter, PQParameter::AISR);
+    UT_ASSERT_FALSE(capabilities.isSupported);
+    stopClose(controller);
+}
+
+/**
  * @brief Validates refresh-rate and frame-rate-matching controls.
  *
  * This test reads the refresh rate, applies a service-supported rate, verifies
@@ -444,6 +742,59 @@ UT_ADD_TEST(VTS_L1_PANEL, refreshRateAndFrameRateMatching_pos)
         UT_ASSERT_TRUE(status.isOk());
         UT_ASSERT_TRUE(result);
     }
+    stopClose(controller);
+}
+
+/**
+ * @brief Validates refresh-rate and frame-rate-matching rejections.
+ *
+ * This test verifies that refresh-rate and frame-rate-matching APIs reject
+ * STOPPED use, and that an unsupported refresh rate is rejected without
+ * changing the current rate.
+ *
+ * **Test Group ID:** 01@n
+ * **Test Case ID:** 017@n
+ * **Priority:** High@n
+ *
+ * **Pre-Conditions:** Panel controller can be opened and started.@n
+ * **Dependencies:** Panel capabilities must provide supported refresh rates.@n
+ * **User Interaction:** None@n
+ *
+ * **Test Procedure:**@n
+ * | Step | Action | Input | Expected Result | Remarks |@n
+ * |01|Open controller without starting it|N/A|Controller is STOPPED|Setup|@n
+ * |02|Call each refresh and frame-rate API|Valid arguments|EX_ILLEGAL_STATE is returned|Invalid state|@n
+ * |03|Close controller|Controller|Close succeeds|Cleanup|@n
+ * |04|Open and start controller|N/A|Controller is STARTED|Setup|@n
+ * |05|Read baseline refresh rate|Controller|Baseline rate is returned|Baseline|@n
+ * |06|Set a rate that is not advertised|-1.0 Hz|Call succeeds and returns false|Rejection|@n
+ * |07|Read refresh rate|Controller|Rate equals the baseline|No change|@n
+ * |08|Stop and close|Controller|Cleanup succeeds|Cleanup|@n
+ */
+UT_ADD_TEST(VTS_L1_PANEL, refreshRateAndFrameRateMatching_neg)
+{
+    android::sp<IPanelOutputController> controller;
+    UT_ASSERT_TRUE_FATAL(openStopped(controller));
+    double rate = 0.0;
+    bool flag = false;
+    expectException(controller->getRefreshRate(&rate), Status::EX_ILLEGAL_STATE);
+    expectException(controller->setRefreshRate(-1.0, &flag), Status::EX_ILLEGAL_STATE);
+    expectException(controller->getFrameRateMatching(&flag), Status::EX_ILLEGAL_STATE);
+    expectException(controller->setFrameRateMatching(true, &flag), Status::EX_ILLEGAL_STATE);
+    closeStopped(controller);
+
+    UT_ASSERT_TRUE_FATAL(openStarted(controller));
+    double baseline = 0.0;
+    Status status = controller->getRefreshRate(&baseline);
+    UT_ASSERT_TRUE_FATAL(status.isOk());
+    status = controller->setRefreshRate(-1.0, &flag);
+    UT_ASSERT_TRUE_FATAL(status.isOk());
+    UT_ASSERT_FALSE(flag);
+
+    double current = 0.0;
+    status = controller->getRefreshRate(&current);
+    UT_ASSERT_TRUE_FATAL(status.isOk());
+    UT_ASSERT_EQUAL(current, baseline);
     stopClose(controller);
 }
 
@@ -504,6 +855,41 @@ UT_ADD_TEST(VTS_L1_PANEL, videoSourceAndVideoProperties_pos)
 }
 
 /**
+ * @brief Validates that video source and video property APIs are rejected while STOPPED.
+ *
+ * **Test Group ID:** 01@n
+ * **Test Case ID:** 018@n
+ * **Priority:** High@n
+ *
+ * **Pre-Conditions:** Panel controller is opened but not started.@n
+ * **Dependencies:** Panel source override and video property APIs.@n
+ * **User Interaction:** None@n
+ *
+ * **Test Procedure:**@n
+ * | Step | Action | Input | Expected Result | Remarks |@n
+ * |01|Open controller without starting it|N/A|Controller is STOPPED|Setup|@n
+ * |02|Get and set source override|Source|EX_ILLEGAL_STATE is returned|Invalid state|@n
+ * |03|Get video source, dynamic range, frame rate, and resolution|Output parameters|EX_ILLEGAL_STATE is returned|Invalid state|@n
+ * |04|Close controller|Controller|Close succeeds|Cleanup|@n
+ */
+UT_ADD_TEST(VTS_L1_PANEL, videoSourceAndVideoProperties_neg)
+{
+    android::sp<IPanelOutputController> controller;
+    UT_ASSERT_TRUE_FATAL(openStopped(controller));
+    PanelSource source;
+    DynamicRange dynamicRange;
+    std::array<int32_t, 2> frameRate;
+    std::array<int32_t, 2> resolution;
+    expectException(controller->getVideoSourceOverride(&source), Status::EX_ILLEGAL_STATE);
+    expectException(controller->setVideoSourceOverride(source), Status::EX_ILLEGAL_STATE);
+    expectException(controller->getVideoSource(&source), Status::EX_ILLEGAL_STATE);
+    expectException(controller->getDynamicRange(&dynamicRange), Status::EX_ILLEGAL_STATE);
+    expectException(controller->getVideoFrameRate(&frameRate), Status::EX_ILLEGAL_STATE);
+    expectException(controller->getVideoResolution(&resolution), Status::EX_ILLEGAL_STATE);
+    closeStopped(controller);
+}
+
+/**
  * @brief Validates calibration-mode transitions.
  *
  * This test confirms calibration mode is disabled initially, enables it,
@@ -535,15 +921,67 @@ UT_ADD_TEST(VTS_L1_PANEL, calibrationMode_pos)
     UT_ASSERT_FALSE_FATAL(calibrationMode);
 
     bool result = false;
-    status = controller->enableCalibrationMode(true, &result);
+    status = setCalibrationMode(controller, true, &result);
     UT_ASSERT_TRUE_FATAL(status.isOk());
     UT_ASSERT_TRUE_FATAL(result);
     status = controller->getCalibrationMode(&calibrationMode);
     UT_ASSERT_TRUE_FATAL(status.isOk());
     UT_ASSERT_TRUE(calibrationMode);
 
-    status = controller->enableCalibrationMode(false, &result);
+    status = setCalibrationMode(controller, false, &result);
     UT_ASSERT_TRUE_FATAL(status.isOk());
     UT_ASSERT_TRUE(result);
+    stopClose(controller);
+}
+
+/**
+ * @brief Validates calibration mode is rejected while STOPPED and repeated requests report no change.
+ *
+ * **Test Group ID:** 01@n
+ * **Test Case ID:** 019@n
+ * **Priority:** High@n
+ *
+ * **Pre-Conditions:** Panel controller can be opened and started.@n
+ * **Dependencies:** getCalibrationMode() and enableCalibrationMode().@n
+ * **User Interaction:** None@n
+ *
+ * **Test Procedure:**@n
+ * | Step | Action | Input | Expected Result | Remarks |@n
+ * |01|Open controller without starting it|N/A|Controller is STOPPED|Setup|@n
+ * |02|Get and enable calibration mode|Controller|EX_ILLEGAL_STATE is returned|Invalid state|@n
+ * |03|Close controller|Controller|Close succeeds|Cleanup|@n
+ * |04|Open and start controller|N/A|Controller is STARTED|Setup|@n
+ * |05|Enable calibration mode|true|Mode changes and returns true|Transition|@n
+ * |06|Enable again|true|Call succeeds and returns false|No change|@n
+ * |07|Disable calibration mode|false|Mode changes and returns true|Transition|@n
+ * |08|Disable again|false|Call succeeds and returns false|No change|@n
+ * |09|Stop and close|Controller|Cleanup succeeds|Cleanup|@n
+ */
+UT_ADD_TEST(VTS_L1_PANEL, calibrationMode_neg)
+{
+    android::sp<IPanelOutputController> controller;
+    UT_ASSERT_TRUE_FATAL(openStopped(controller));
+    bool flag = false;
+    expectException(controller->getCalibrationMode(&flag), Status::EX_ILLEGAL_STATE);
+    expectException(controller->enableCalibrationMode(true, &flag), Status::EX_ILLEGAL_STATE);
+    closeStopped(controller);
+
+    UT_ASSERT_TRUE_FATAL(openStarted(controller));
+    bool result = false;
+    Status status = setCalibrationMode(controller, true, &result);
+    UT_ASSERT_TRUE_FATAL(status.isOk());
+    UT_ASSERT_TRUE_FATAL(result);
+
+    status = controller->enableCalibrationMode(true, &result);
+    UT_ASSERT_TRUE_FATAL(status.isOk());
+    UT_ASSERT_FALSE(result);
+
+    status = setCalibrationMode(controller, false, &result);
+    UT_ASSERT_TRUE_FATAL(status.isOk());
+    UT_ASSERT_TRUE_FATAL(result);
+
+    status = controller->enableCalibrationMode(false, &result);
+    UT_ASSERT_TRUE_FATAL(status.isOk());
+    UT_ASSERT_FALSE(result);
     stopClose(controller);
 }
