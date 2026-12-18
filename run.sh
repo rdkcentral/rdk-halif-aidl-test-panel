@@ -38,20 +38,4 @@ for required_file in vts_panel_hal_test libpanel-vcurrent-cpp.so \
     fi
 done
 
-if [[ "${START_SERVICE:-0}" == "1" ]]; then
-    if ! pgrep -f "servicemanager" >/dev/null; then
-        "${BIN_DIR}/servicemanager" &
-        service_manager_pid=$!
-        sleep 1
-    fi
-
-    if ! pgrep -f "Vendor-Panel" >/dev/null; then
-        "${BIN_DIR}/Vendor-Panel" &
-        hal_service_pid=$!
-        sleep 1
-    fi
-
-    trap 'kill "${hal_service_pid:-}" 2>/dev/null || true; kill "${service_manager_pid:-}" 2>/dev/null || true' EXIT
-fi
-
 "${BIN_DIR}/vts_panel_hal_test" "$@"
