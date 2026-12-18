@@ -40,9 +40,6 @@ struct panelHFP
     bool frameRateMatchingSupported = false;
     std::vector<com::rdk::hal::panel::PQParameter> supportedPQParameters;
     std::vector<double> supportedRefreshRatesHz;
-    // HFP source instances are optional. L1 capability validation is by source
-    // family because an implementation may expose a concrete instance only when
-    // that input is physically present.
     std::vector<com::rdk::hal::panel::PanelSource> supportedAVSources;
     std::vector<com::rdk::hal::videodecoder::DynamicRange> supportedDynamicRanges;
     std::vector<std::string> supportedColourTemperatures;
