@@ -1,0 +1,10 @@
+panel:
+  L3:
+    Panel_PictureModeApplication:
+      Controls:
+        repeat_count: 1
+        event_timeout_ms: 5000
+        verify_source_switching: true
+        picture_modes: [Entertainment, Movie, Sports, Game, Custom, Vivid]
+        dynamic_ranges: [SDR, HLG, HDR10, DOLBY_VISION]
+        supported_sources: [IP, TUNER, HDMI_1, HDMI_2, HDMI_3, COMPOSITE_1]

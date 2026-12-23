@@ -1,0 +1,18 @@
+panel:
+  L3:
+    Panel_PQParameterApplication:
+      Controls:
+        repeat_count: 1
+        event_timeout_ms: 5000
+        supported_pq_parameters:
+          [BRIGHTNESS, CONTRAST, SHARPNESS, SATURATION, HUE, MANUAL_BACKLIGHT,
+           SDR_GAMMA, COLOR_TEMPERATURE, DIMMING_SETTINGS, LOW_LATENCY_STATE, MEMC,
+           LOCAL_CONTRAST_LEVEL, MPEG_NOISE_REDUCTION, NOISE_REDUCTION, AI_PQ_ENGINE,
+           AMBIENT_LIGHT_SENSOR_CONTROL, PRECISION_DETAIL, DV_CALIBRATION, TWO_POINT_WB,
+           MULTI_POINT_WB, COLOUR_MANAGEMENT_SETTINGS, DYNAMIC_CONTRAST_LEVEL,
+           TONE_MAPPING_SETTINGS]
+        picture_modes: [Entertainment, Movie, Sports, Game, Custom, Vivid]
+        dynamic_ranges: [SDR, HLG, HDR10, DOLBY_VISION]
+        supported_sources: [IP, TUNER, HDMI_1, HDMI_2, HDMI_3, COMPOSITE_1]
+        supported_colour_temperatures: [WARM, NORMAL, COLD, SUPER_COLD, CUSTOM]
+        candidate_value_sources: [supported_values, range_bounds]

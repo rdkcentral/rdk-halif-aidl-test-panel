@@ -1,0 +1,13 @@
+panel:
+  L3:
+    Panel_CalibrationModeOperation:
+      Controls:
+        repeat_count: 1
+        event_timeout_ms: 5000
+        deferred_parameter: BRIGHTNESS
+        calibration_parameters: [TWO_POINT_WB, MULTI_POINT_WB, DV_CALIBRATION]
+        picture_modes: [Entertainment, Movie, Sports, Game, Custom, Vivid]
+        dynamic_ranges: [SDR, HLG, HDR10, DOLBY_VISION]
+        supported_sources: [IP, TUNER, HDMI_1, HDMI_2, HDMI_3, COMPOSITE_1]
+        supported_colour_temperatures: [WARM, NORMAL, COLD, SUPER_COLD, CUSTOM]
+        candidate_value_sources: [supported_values, range_bounds]
