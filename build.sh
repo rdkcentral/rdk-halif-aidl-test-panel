@@ -421,6 +421,8 @@ install_test()
     install -m 755 "${TOP}/run.sh" "${INSTALL_PATH}/"
     rm -rf "${INSTALL_PATH}/profiles"
     cp -a "${TOP}/profiles" "${INSTALL_PATH}/"
+    rm -rf "${INSTALL_PATH}/test_configuration"
+    cp -a "${TOP}/test_configuration" "${INSTALL_PATH}/"
 
     tar -C "${INSTALL_PATH}" -czf "${BUILD_DIR}/vts-Panel.tar.gz" .
 }

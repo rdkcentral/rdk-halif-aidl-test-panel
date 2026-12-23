@@ -1,0 +1,8 @@
+panel:
+  L3:
+    Panel_VideoPlaybackAndSettings:
+      Controls:
+        repeat_count: 2
+        event_timeout_ms: 5000
+        values: [true, false]
+        supported_sources: [HDMI_1, HDMI_2, HDMI_3, COMPOSITE_1]

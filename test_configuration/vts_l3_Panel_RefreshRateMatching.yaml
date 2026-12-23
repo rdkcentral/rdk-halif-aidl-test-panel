@@ -1,0 +1,10 @@
+panel:
+  L3:
+    Panel_RefreshRateMatching:
+      Controls:
+        repeat_count: 2
+        event_timeout_ms: 5000
+        values: [true, false]
+        frame_rate_matching_supported: true
+        supported_refresh_rates_hz: [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60,
+                                     75, 85, 100, 120, 144, 165, 240]
